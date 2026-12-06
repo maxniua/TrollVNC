@@ -19,6 +19,7 @@
 #warning This file must be compiled with ARC. Use -fobjc-arc flag.
 #endif
 
+#import <Accelerate/Accelerate.h>
 #import <UIKit/UIDevice.h>
 #import <UIKit/UIGeometry.h>
 #import <UIKit/UIImage.h>
@@ -390,6 +391,150 @@ static CFIndex sDirtyFrameCount = 0;
 
 - (void)forceNextFrameUpdate {
     sDirtyFrameCount = 0; // Force next frame to be treated as dirty
+}
+
+#pragma mark - Native Snapshot
+
+static NSString *const kTVSnapshotErrorDomain = @"com.82flex.trollvnc.snapshot";
+
+static NSError *TVSnapshotMakeError(NSInteger code, NSString *reason) {
+    return [NSError errorWithDomain:kTVSnapshotErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey : reason}];
+}
+
+// Current OrientationPadFix quadrant as used by -init (ignored on the simulator, like -init does).
+static int TVSnapshotPadFixQuad(void) {
+#if !TARGET_IPHONE_SIMULATOR
+    return gOrientationFixQuad & 3;
+#else
+    return 0;
+#endif
+}
+
+- (void)getNativeSnapshotWidth:(size_t *)outWidth height:(size_t *)outHeight {
+    size_t w = (size_t)[mRenderProperties[(__bridge NSString *)kIOSurfaceWidth] intValue];
+    size_t h = (size_t)[mRenderProperties[(__bridge NSString *)kIOSurfaceHeight] intValue];
+    if (TVSnapshotPadFixQuad() % 2 != 0) {
+        // Surface is landscape-shaped (see -init); the snapshot is rotated back to portrait.
+        size_t tmp = w;
+        w = h;
+        h = tmp;
+    }
+    if (outWidth)
+        *outWidth = w;
+    if (outHeight)
+        *outHeight = h;
+}
+
+- (BOOL)copyNativeSnapshotBGRA:(NSData *_Nullable *_Nullable)outData
+                         width:(size_t *)outWidth
+                        height:(size_t *)outHeight
+                         error:(NSError **)outError {
+    if (outData)
+        *outData = nil;
+
+    static NSObject *sSnapshotLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sSnapshotLock = [[NSObject alloc] init];
+    });
+
+    @synchronized(sSnapshotLock) {
+        // A private surface per request: never shared with the streaming loop, freed right after the copy,
+        // so there is no memory cost while no snapshot is requested.
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
+        if (!surface) {
+            if (outError)
+                *outError = TVSnapshotMakeError(1, @"截图失败: 申请截图缓冲失败(IOSurfaceCreate)");
+            return NO;
+        }
+
+        // Same call and same surface properties (BGRA, sRGB-tagged) as the streaming path, rendered directly
+        // into our own surface (the streaming path renders into its own static surface, then transfers).
+        CARenderServerRenderDisplay(0 /* Main Display */, CFSTR("LCD"), surface, 0, 0);
+
+        IOReturn lockRet = IOSurfaceLock(surface, 0x00000001 /* kIOSurfaceLockReadOnly */, NULL);
+        if (lockRet != kIOReturnSuccess) {
+            CFRelease(surface);
+            if (outError)
+                *outError = TVSnapshotMakeError(2, @"截图失败: 锁定截图缓冲失败(IOSurfaceLock)");
+            return NO;
+        }
+
+        const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+        const size_t srcW = IOSurfaceGetWidth(surface);
+        const size_t srcH = IOSurfaceGetHeight(surface);
+        const size_t srcBPR = IOSurfaceGetBytesPerRow(surface);
+        const int fixQ = TVSnapshotPadFixQuad();
+
+        const size_t dstW = (fixQ % 2 == 0) ? srcW : srcH;
+        const size_t dstH = (fixQ % 2 == 0) ? srcH : srcW;
+        const size_t dstBPR = dstW * 4;
+
+        NSMutableData *data = nil;
+        BOOL ok = (base != NULL && srcW > 0 && srcH > 0 && srcBPR >= srcW * 4);
+        if (ok) {
+            data = [NSMutableData dataWithLength:dstBPR * dstH];
+            ok = (data != nil && data.length == dstBPR * dstH);
+        }
+
+        if (ok) {
+            uint8_t *dst = (uint8_t *)data.mutableBytes;
+            if (fixQ == 0) {
+                // Portrait surface: strip row padding only. Pixels are copied byte-for-byte.
+                for (size_t y = 0; y < srcH; ++y) {
+                    memcpy(dst + y * dstBPR, base + y * srcBPR, dstBPR);
+                }
+            } else {
+                // Rotate clockwise by OrientationPadFix quadrants (same constants as handleFramebuffer()).
+                vImage_Buffer srcBuf = {.data = (void *)base,
+                                        .height = (vImagePixelCount)srcH,
+                                        .width = (vImagePixelCount)srcW,
+                                        .rowBytes = srcBPR};
+                vImage_Buffer dstBuf = {.data = dst,
+                                        .height = (vImagePixelCount)dstH,
+                                        .width = (vImagePixelCount)dstW,
+                                        .rowBytes = dstBPR};
+                uint8_t rotConst = kRotate0DegreesClockwise;
+                switch (fixQ) {
+                case 1:
+                    rotConst = kRotate90DegreesClockwise;
+                    break;
+                case 2:
+                    rotConst = kRotate180DegreesClockwise;
+                    break;
+                case 3:
+                    rotConst = kRotate270DegreesClockwise;
+                    break;
+                default:
+                    rotConst = kRotate0DegreesClockwise;
+                    break;
+                }
+                uint8_t bg[4] = {0, 0, 0, 0};
+                vImage_Error rerr = vImageRotate90_ARGB8888(&srcBuf, &dstBuf, rotConst, bg, kvImageNoFlags);
+                if (rerr != kvImageNoError) {
+                    TVLog(@"snapshot: vImageRotate90_ARGB8888 failed: %ld", (long)rerr);
+                    ok = NO;
+                }
+            }
+        }
+
+        IOSurfaceUnlock(surface, 0x00000001 /* kIOSurfaceLockReadOnly */, NULL);
+        CFRelease(surface);
+
+        if (!ok) {
+            if (outError)
+                *outError = TVSnapshotMakeError(3, @"截图失败: 拷贝或旋转画面失败");
+            return NO;
+        }
+
+        if (outData)
+            *outData = data;
+        if (outWidth)
+            *outWidth = dstW;
+        if (outHeight)
+            *outHeight = dstH;
+        return YES;
+    }
 }
 
 #pragma mark - Private Methods

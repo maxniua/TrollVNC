@@ -102,6 +102,46 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (void)forceNextFrameUpdate;
 
+#pragma mark - Native Snapshot (for the side-band snapshot service)
+
+/**
+ Synchronously render the current screen into a PRIVATE IOSurface (never the one used by the
+ streaming loop above) and copy it out as tightly packed BGRA (memory order B,G,R,A; 4 bytes per
+ pixel, rows without padding). Length of *outData = width * height * 4.
+
+ Thread-safe; may be called on any queue (calls are serialized internally). Does not touch the
+ dirty-frame counter or the CADisplayLink, so the VNC capture/encode loop is not affected.
+
+ Output orientation ("script frame" = the device's PORTRAIT native frame buffer, the same frame
+ AnJian's SnapShot saves; 8P = 1242x2208, SE2 = 750x1334):
+ - The image is NOT rotated by the UI orientation. A landscape game therefore appears rotated by
+   90 degrees inside the (portrait) image, exactly like the raw LCD buffer.
+ - OrientationPadFix == 0 (all ControlPro phones): the rendered surface already is the portrait
+   frame; it is copied as-is.
+ - OrientationPadFix != 0: the rendered surface is rotated clockwise by OrientationPadFix
+   quadrants (same vImageRotate90 constants as handleFramebuffer() in trollvncserver.mm). For odd
+   values the surface is landscape-shaped (see -init) and this turns it back to portrait, so the
+   output is always the portrait native size. This equals the VNC frame the server would produce at
+   Scale=1 while the UI is in Portrait.
+
+ Relation to touch mapping (vncPointToDevicePoint() in trollvncserver.mm): touches are injected in
+ the UNROTATED surface space (gSrcWidth x gSrcHeight). With OrientationPadFix == 0 that space is
+ identical to this snapshot's pixel space, so a VNC point maps to snapshot pixel (dx, dy) directly.
+ With OrientationPadFix != 0 the device point must additionally be rotated clockwise by
+ OrientationPadFix quadrants to land on this snapshot (see docs/SNAPSHOT.md).
+
+ Returns NO and fills *outError (localized description is a one-line Chinese reason) on failure.
+ */
+- (BOOL)copyNativeSnapshotBGRA:(NSData *_Nullable *_Nullable)outData
+                         width:(size_t *)outWidth
+                        height:(size_t *)outHeight
+                         error:(NSError **)outError;
+
+/**
+ Width/height that -copyNativeSnapshotBGRA:... will return, without rendering anything.
+ */
+- (void)getNativeSnapshotWidth:(size_t *)outWidth height:(size_t *)outHeight;
+
 @end
 
 NS_ASSUME_NONNULL_END
