@@ -52,6 +52,7 @@
 #import "PSAssistiveTouchSettingsDetail.h"
 #import "STHIDEventGenerator.h"
 #import "ScreenCapturer.h"
+#import "SnapshotServer.h"
 
 #define LocalizedString(key, comment, bundle, table)                                                                   \
     (NSLocalizedStringFromTableInBundle((key), (table), (bundle), (comment)) ?: (key))
@@ -124,6 +125,10 @@ static int gHttpPort = 0;
 static char *gHttpDirOverride = NULL;
 static char *gSslCertPath = NULL;
 static char *gSslKeyPath = NULL;
+
+// Side-band lossless snapshot service (see docs/SNAPSHOT.md). Same bind address policy as the VNC port.
+static int gSnapshotPort = 5912;       // 0 = disabled; override via SnapshotPort pref
+static NSString *gSnapshotToken = nil; // nil/empty = no authentication; override via SnapshotToken pref
 
 // Bonjour / mDNS Auto-Discovery
 static BOOL gBonjourEnabled = YES; // publish _rfb._tcp (and optional _http._tcp)
@@ -650,6 +655,24 @@ static void parseDaemonOptions(void) {
         }
     }
 
+    NSNumber *snapshotPortN = [prefs objectForKey:@"SnapshotPort"];
+    if ([snapshotPortN isKindOfClass:[NSNumber class]] || [snapshotPortN isKindOfClass:[NSString class]]) {
+        int v = snapshotPortN.intValue;
+        if (v == 0) {
+            gSnapshotPort = 0; // disabled
+        } else if (v < 1024 || v > 65535) {
+            TVLog(@"-daemon: invalid SnapshotPort=%d; using default 5912", v);
+            gSnapshotPort = 5912;
+        } else {
+            gSnapshotPort = v;
+        }
+    }
+
+    NSString *snapshotToken = [prefs objectForKey:@"SnapshotToken"];
+    if ([snapshotToken isKindOfClass:[NSString class]]) {
+        gSnapshotToken = (snapshotToken.length > 0) ? snapshotToken : nil;
+    }
+
     // Booleans
     NSNumber *enableN = [prefs objectForKey:@"Enabled"];
     if ([enableN isKindOfClass:[NSNumber class]])
@@ -907,6 +930,7 @@ static void parseDaemonOptions(void) {
     [cfg appendFormat:@"name='%@' ", gDesktopName];
     [cfg appendFormat:@"bindHost='%@' ", gBindHost];
     [cfg appendFormat:@"port=%d http=%d ", gPort, gHttpPort];
+    [cfg appendFormat:@"snapshot=%d snapshotToken=%@ ", gSnapshotPort, gSnapshotToken ? @"on" : @"off"];
 
     // Reverse connection summary
     const char *revModeStr = isRepeaterEnabled() ? (gRepeaterMode == 2 ? "repeater" : "viewer") : "off";
@@ -3994,6 +4018,48 @@ void tvCtlHandleConnection(int cfd, struct sockaddr_in caddr) {
     close(cfd);
 }
 
+#pragma mark - Snapshot Server
+
+// Small accessor so SnapshotServer reads the live values instead of keeping copies.
+// rotationQuad is the very same expression vncPointToDevicePoint() starts from (before + gOrientationFixQuad).
+static void tvFillSnapshotMeta(TVSnapshotMeta *meta) {
+    if (!meta)
+        return;
+    meta->rotationQuad = (gOrientationSyncEnabled ? gRotationQuad.load(std::memory_order_relaxed) : 0) & 3;
+    meta->padFix = gOrientationFixQuad;
+    meta->fbWidth = gWidth;
+    meta->fbHeight = gHeight;
+    meta->scale = gScale;
+}
+
+static void tvStartSnapshotServerIfNeeded(void) {
+    if (gSnapshotPort <= 0) {
+        TVLog(@"Snapshot server disabled (SnapshotPort=0)");
+        return;
+    }
+    if (gPort <= 0 || isRepeaterEnabled()) {
+        // Bind policy follows the VNC main port; there is no local VNC listener in reverse mode.
+        TVLog(@"Snapshot server not started: VNC main port is not listening (port=%d, reverse=%@)", gPort,
+              isRepeaterEnabled() ? @"YES" : @"NO");
+        return;
+    }
+
+    static NSString *sServerVersion = [NSString stringWithFormat:@"%s+snapshot1", MYSTRINGIFY(PACKAGE_VERSION)];
+    BOOL ok = [[SnapshotServer sharedServer] startWithPort:gSnapshotPort
+                                                  bindHost:gBindHost
+                                                     token:gSnapshotToken
+                                             serverVersion:sServerVersion
+                                              metaProvider:^(TVSnapshotMeta *meta) {
+                                                  tvFillSnapshotMeta(meta);
+                                              }];
+    if (!ok) {
+        // Never fatal: the VNC server keeps running without the snapshot service.
+        TVLog(@"Snapshot server failed to start on port %d (VNC keeps running)", gSnapshotPort);
+    }
+}
+
+static void tvStopSnapshotServer(void) { [[SnapshotServer sharedServer] stop]; }
+
 #pragma mark - User Notifications
 
 static void tvPublishUserSingleNotifs(void) {
@@ -5028,6 +5094,9 @@ static void cleanupAndExit(int code) {
     // Stop control socket if any
     tvStopControlSocket();
 
+    // Stop snapshot service if any
+    tvStopSnapshotServer();
+
     // Stop event thread if running
     tvStopRfbEventThread();
 
@@ -5200,6 +5269,7 @@ int main(int argc, const char *argv[]) {
         installTerminationHandlers();
 
         tvStartControlSocketIfNeeded();
+        tvStartSnapshotServerIfNeeded();
     }
 
     CFRunLoopRun();
